@@ -508,6 +508,15 @@ export const CanvasBoard: React.FC<CanvasBoardProps> = ({
                   >
                     胶囊
                   </button>
+                  <button
+                    type="button"
+                    onClick={()=>changeShapeVariant('diamond')}
+                    className="px-1. py-0.5 rounded hover:bg-slate-100 tex-slate-600"
+
+                  >
+                    菱形
+                  </button>
+              
                 </>
               )}
               <div className="w-px h-4 bg-slate-200" />
@@ -704,7 +713,7 @@ export const CanvasBoard: React.FC<CanvasBoardProps> = ({
             const isHighlighted = highlightedSet.has(node.id);
             const isConnectSource = connectSourceId === node.id;
             const isEditing = editingId === node.id;
-
+            const isDiamond=node.type==='shape'&&node.shapeVariant==='diamond'
             const borderRadius =
               node.type === 'shape' && node.shapeVariant === 'pill'
                 ? '9999px'
@@ -721,7 +730,7 @@ export const CanvasBoard: React.FC<CanvasBoardProps> = ({
                   startEditing(node);
                 }}
                 className={`pointer-events-auto absolute group flex items-center justify-center p-2.5 text-center transition-shadow ${
-                  node.type === 'sticky' ? 'shadow-md' : node.type === 'shape' ? 'shadow-sm' : ''
+                  node.type === 'sticky' ? 'shadow-md' : !isDiamond &&node.type === 'shape' ? 'shadow-sm' : ''
                 } ${isHighlighted ? 'ring-4 ring-blue-400/70 animate-pulse' : ''} ${
                   isSelected ? 'ring-2 ring-blue-600 shadow-lg' : ''
                 } ${isConnectSource ? 'ring-2 ring-indigo-500 ring-offset-2' : ''}`}
@@ -730,8 +739,8 @@ export const CanvasBoard: React.FC<CanvasBoardProps> = ({
                   top: node.y,
                   width: node.width,
                   height: node.height,
-                  backgroundColor: node.fill,
-                  border: node.type === 'text' && !isSelected ? '1px dashed transparent' : `1.5px solid ${node.stroke}`,
+                  backgroundColor: isDiamond?'transparent':node.fill,
+                  border:isDiamond?'none': node.type === 'text' && !isSelected ? '1px dashed transparent' : `1.5px solid ${node.stroke}`,
                   borderRadius,
                   color: node.textColor,
                   fontSize: node.fontSize,
@@ -745,7 +754,22 @@ export const CanvasBoard: React.FC<CanvasBoardProps> = ({
                 >
                   {node.id}
                 </span>
-
+                {/* 菱形节点专用：用 SVG 多边形画一个撑满盒子的菱形底图 */}
+                {isDiamond && (
+                  <svg
+                    viewBox="0 0 100 100"
+                    preserveAspectRatio="none" // 允许随节点宽高拉伸，不变形
+                    className="absolute inset-0 w-full h-full pointer-events-none"
+                  >
+                    <polygon
+                      points="50,2 98,50 50,98 2,50" // 上、右、下、左四个顶点坐标
+                      fill={node.fill}
+                      stroke={node.stroke}
+                      strokeWidth={2.5}
+                      vectorEffect="non-scaling-stroke" // 拉伸时边框保持均匀细线
+                    />
+                  </svg>
+                )}
                 {isEditing ? (
                   <textarea
                     autoFocus
@@ -764,7 +788,7 @@ export const CanvasBoard: React.FC<CanvasBoardProps> = ({
                     style={{ fontSize: node.fontSize }}
                   />
                 ) : (
-                  <div className="w-full break-words whitespace-pre-wrap leading-snug pointer-events-none">
+                  <div className="relative z-10 w-full break-words whitespace-pre-wrap leading-snug pointer-events-none">
                     {node.text}
                   </div>
                 )}
