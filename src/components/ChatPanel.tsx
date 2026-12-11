@@ -97,7 +97,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       onUpdateConfig({
         ...config,
         provider: 'openai_compatible',
-        baseUrl: config.baseUrl || 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        // 从 DeepSeek 切换过来时，不能继续沿用 DeepSeek 的 baseUrl。
+        baseUrl:
+          !config.baseUrl || config.baseUrl === 'https://api.deepseek.com'
+            ? 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+            : config.baseUrl,
         model: config.model === 'deepseek-chat' ? 'qwen-plus' : config.model,
       });
     } else {
