@@ -19,6 +19,7 @@ interface CanvasBoardProps {
   elements: CanvasElement[];
   selectedIds: string[];
   highlightedIds: string[];
+  isReadOnly?: boolean;
   onChangeElements: (next: CanvasElement[]) => void;
   onChangeSelectedIds: (nextIds: string[]) => void;
 }
@@ -36,6 +37,7 @@ export const CanvasBoard: React.FC<CanvasBoardProps> = ({
   elements,
   selectedIds,
   highlightedIds,
+  isReadOnly = false,
   onChangeElements,
   onChangeSelectedIds,
 }) => {
@@ -89,7 +91,7 @@ export const CanvasBoard: React.FC<CanvasBoardProps> = ({
   // 键盘 Delete 删除选中元素
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (editingId) return;
+      if (isReadOnly || editingId) return;
       const activeTag = document.activeElement?.tagName;
       if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') return;
 
@@ -201,7 +203,7 @@ export const CanvasBoard: React.FC<CanvasBoardProps> = ({
     const centerY = rect ? (rect.height / 2 - pan.y) / zoom : 220;
     const defaults = defaultStyleForType(type);
     const offset = (nodes.length % 5) * 24;
-    const id = generateId(type);
+    const id = generateId(type, elements.map((el) => el.id));
     const labelMap = {
       shape: '新图形节点',
       sticky: '双击编辑便签',
@@ -276,7 +278,7 @@ export const CanvasBoard: React.FC<CanvasBoardProps> = ({
         if (!exists) {
           const now = Date.now();
           const newEdge: EdgeElement = {
-            id: generateId('edge'),
+            id: generateId('edge', elements.map((el) => el.id)),
             type: 'edge',
             fromId: connectSourceId,
             toId: node.id,
@@ -510,13 +512,11 @@ export const CanvasBoard: React.FC<CanvasBoardProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={()=>changeShapeVariant('diamond')}
-                    className="px-1. py-0.5 rounded hover:bg-slate-100 tex-slate-600"
-
+                    onClick={() => changeShapeVariant('diamond')}
+                    className="px-1.5 py-0.5 rounded hover:bg-slate-100 text-slate-600"
                   >
                     菱形
                   </button>
-              
                 </>
               )}
               <div className="w-px h-4 bg-slate-200" />
@@ -828,6 +828,14 @@ export const CanvasBoard: React.FC<CanvasBoardProps> = ({
           )}
         </div>
       </div>
+
+      {isReadOnly && (
+        <div className="absolute inset-0 z-40 flex cursor-wait items-start justify-center bg-slate-900/5 backdrop-blur-[1px]">
+          <div className="mt-20 rounded-lg bg-slate-900/85 px-3 py-1.5 text-xs text-white shadow-lg">
+            Agent 正在改写画布，编辑已暂时锁定…
+          </div>
+        </div>
+      )}
     </div>
   );
 };

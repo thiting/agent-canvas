@@ -9,6 +9,15 @@ import {
   generateId,
   STORAGE_KEYS,
 } from './engine/canvasStore';
+import {
+  normalizeConfig,
+  normalizeElements,
+  normalizeLogs,
+  normalizeMessages,
+  normalizeSelectedIds,
+  readJson,
+  safeSetJson,
+} from './engine/persistence';
 import { createLargeCanvasSample, createMessyFlowSample } from './engine/sampleData';
 import { getRuntime } from './runtime/agentRuntime';
 import type {
@@ -39,31 +48,26 @@ const INITIAL_MESSAGES: ChatMessage[] = [
   },
 ];
 
-function loadJson<T>(key: string, fallback: T): T {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
 export function App() {
-  const [elements, setElements] = useState<CanvasElement[]>(() =>
-    loadJson<CanvasElement[]>(STORAGE_KEYS.ELEMENTS, createMessyFlowSample())
-  );
+  const [elements, setElements] = useState<CanvasElement[]>(() => {
+    const stored = readJson(STORAGE_KEYS.ELEMENTS);
+    return stored === undefined ? createMessyFlowSample() : normalizeElements(stored);
+  });
   const [selectedIds, setSelectedIds] = useState<string[]>(() =>
-    loadJson<string[]>(STORAGE_KEYS.SELECTED, [])
+    normalizeSelectedIds(readJson(STORAGE_KEYS.SELECTED), elements)
   );
-  const [logs, setLogs] = useState<AgentExecutionLog[]>(() =>
-    loadJson<AgentExecutionLog[]>(STORAGE_KEYS.LOGS, [])
-  );
-  const [messages, setMessages] = useState<ChatMessage[]>(() =>
-    loadJson<ChatMessage[]>(STORAGE_KEYS.MESSAGES, INITIAL_MESSAGES)
-  );
-  const [config, setConfig] = useState<AgentConfig>(() =>
-    loadJson<AgentConfig>(STORAGE_KEYS.CONFIG, DEFAULT_CONFIG)
-  );
+  const [logs, setLogs] = useState<AgentExecutionLog[]>(() => {
+    const stored = readJson(STORAGE_KEYS.LOGS);
+    return stored === undefined ? [] : normalizeLogs(stored);
+  });
+  const [messages, setMessages] = useState<ChatMessage[]>(() => {
+    const stored = readJson(STORAGE_KEYS.MESSAGES);
+    return stored === undefined ? INITIAL_MESSAGES : normalizeMessages(stored);
+  });
+  const [config, setConfig] = useState<AgentConfig>(() => {
+    const stored = readJson(STORAGE_KEYS.CONFIG);
+    return stored === undefined ? DEFAULT_CONFIG : normalizeConfig(stored, DEFAULT_CONFIG);
+  });
 
   const [highlightedIds, setHighlightedIds] = useState<string[]>([]);
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
@@ -71,23 +75,23 @@ export function App() {
 
   // 本地持久化同步：刷新后画布与 Agent 执行记录不丢失
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.ELEMENTS, JSON.stringify(elements));
+    safeSetJson(STORAGE_KEYS.ELEMENTS, elements);
   }, [elements]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.SELECTED, JSON.stringify(selectedIds));
+    safeSetJson(STORAGE_KEYS.SELECTED, selectedIds);
   }, [selectedIds]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.LOGS, JSON.stringify(logs));
+    safeSetJson(STORAGE_KEYS.LOGS, logs);
   }, [logs]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.MESSAGES, JSON.stringify(messages));
+    safeSetJson(STORAGE_KEYS.MESSAGES, messages);
   }, [messages]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.CONFIG, JSON.stringify(config));
+    safeSetJson(STORAGE_KEYS.CONFIG, config);
   }, [config]);
 
   const contextPreview = useMemo(
@@ -118,6 +122,8 @@ export function App() {
     const targetLog = logs[latestUndoableLogIndex];
     if (!targetLog.beforeSnapshot) return;
 
+    // 撤销时同时取消尚未确认的改写，避免旧确认卡片继续执行。
+    setPendingConfirmation(null);
     setElements(targetLog.beforeSnapshot);
     setSelectedIds([]);
     setLogs((prev) =>
@@ -253,6 +259,15 @@ export function App() {
     if (!pendingConfirmation) return;
     const beforeSnapshot = elements.map((e) => ({ ...e }));
     const execResult = executeToolCallsBatch(elements, pendingConfirmation.toolCalls);
+    const errors = execResult.records.filter((record) => record.status === 'error');
+    const errorText = errors
+      .map((record) => `${record.toolName}: ${record.errorCode ? `${record.errorCode} ` : ''}${record.message}`)
+      .join('；');
+    const resultMessage = execResult.anySuccess
+      ? `已确认并完成改写：${execResult.diff.summary}。${
+          errors.length > 0 ? `其中 ${errors.length} 个工具失败：${errorText}。` : ''
+        }若不满意可点击右上角「撤销AI」一键回退。`
+      : `确认执行失败：${errorText || '没有工具成功执行'}。画布保持原状。`;
 
     setElements(execResult.nextElements);
     setSelectedIds([]);
@@ -261,7 +276,7 @@ export function App() {
       provider: config.provider,
       model: config.provider === 'mock' ? 'mock-agent' : config.model,
       userPrompt: pendingConfirmation.userPrompt,
-      assistantReply: '用户已确认执行大范围改写。',
+      assistantReply: execResult.anySuccess ? '用户已确认执行大范围改写。' : '用户已确认执行，但工具调用失败，画布未改变。',
       contextMode: pendingConfirmation.contextMode,
       contextStats: pendingConfirmation.contextStats,
       toolRecords: execResult.records,
@@ -276,7 +291,7 @@ export function App() {
         id: generateId('msg'),
         role: 'assistant',
         timestamp: Date.now(),
-        content: `已确认并完成改写：${execResult.diff.summary}。若不满意可点击右上角「撤销AI」一键回退。`,
+        content: resultMessage,
         referencedIds: pendingConfirmation.affectedIds,
         toolRecords: execResult.records,
         logId: logEntry.id,
@@ -396,6 +411,7 @@ export function App() {
           elements={elements}
           selectedIds={selectedIds}
           highlightedIds={highlightedIds}
+          isReadOnly={isBusy}
           onChangeElements={setElements}
           onChangeSelectedIds={setSelectedIds}
         />
@@ -408,14 +424,17 @@ export function App() {
           totalCount={elements.length}
           contextPreviewLabel={contextPreview.statsLabel}
           pendingConfirmation={pendingConfirmation}
-          canUndoAgent={latestUndoableLogIndex !== -1}
+          canUndoAgent={latestUndoableLogIndex !== -1 && !isBusy}
           onSendMessage={handleSendMessage}
           onUpdateConfig={setConfig}
           onConfirmPending={handleConfirmPending}
           onRejectPending={handleRejectPending}
           onUndoLastAgent={handleUndoLastAgent}
           onHighlightElementIds={flashHighlight}
-          onClearChat={() => setMessages(INITIAL_MESSAGES)}
+          onClearChat={() => {
+            setMessages(INITIAL_MESSAGES);
+            setPendingConfirmation(null);
+          }}
         />
       </main>
     </div>

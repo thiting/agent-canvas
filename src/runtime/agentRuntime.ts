@@ -94,6 +94,9 @@ export class OpenAICompatibleRuntime implements IAgentRuntime {
 
     let workingElements = req.elements;
     const allToolRecords: ToolExecutionRecord[] = [];
+    // 记录本轮前面已经成功执行的低风险调用。若后面出现高风险调用，
+    // 需要把它们一起挂起并重放，否则确认时前面创建的节点会丢失。
+    const executedCalls: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
     let finalReply = '';
 
     // 最多 4 轮工具循环（含创建后继续连线、或纠错重试）
@@ -125,7 +128,12 @@ export class OpenAICompatibleRuntime implements IAgentRuntime {
         if (tc.type !== 'function') continue;
         let parsedArgs: Record<string, unknown> = {};
         try {
-          parsedArgs = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
+          const rawArgs: unknown = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
+          // 模型可能返回 null、数组或原始值；统一收敛为空对象，
+          // 交给 executeToolCallsBatch 返回结构化错误，而不是让 Runtime 崩溃。
+          if (typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs)) {
+            parsedArgs = rawArgs as Record<string, unknown>;
+          }
         } catch {
           parsedArgs = {};
         }
@@ -147,13 +155,33 @@ export class OpenAICompatibleRuntime implements IAgentRuntime {
       );
 
       if (pending) {
+        const pendingCalls = [...executedCalls, ...parsedCalls];
+        const pendingAffectedIds = Array.from(
+          new Set([
+            ...allToolRecords
+              .filter((record) => record.status === 'success')
+              .flatMap((record) => record.affectedIds),
+            ...pending.affectedIds,
+          ])
+        );
+        const priorRecords: ToolExecutionRecord[] = allToolRecords.map((record) =>
+          record.status === 'success'
+            ? {
+                ...record,
+                status: 'pending_confirmation' as const,
+                message: '等待用户确认后统一执行（本轮前面的成功调用也一并挂起）',
+              }
+            : record
+        );
+
         return {
           reply:
             msg.content?.trim() ||
             `已规划改写方案，但检测到较大范围改动（${pending.description}），请先在下方确认后再执行。`,
-          nextElements: workingElements,
+          // 本轮所有改动都尚未应用到画布；确认后从当前画布统一重放 pendingCalls。
+          nextElements: req.elements,
           toolRecords: [
-            ...allToolRecords,
+            ...priorRecords,
             ...parsedCalls.map((c) => ({
               id: c.id,
               toolName: c.name,
@@ -163,16 +191,26 @@ export class OpenAICompatibleRuntime implements IAgentRuntime {
               affectedIds: pending.affectedIds,
             })),
           ],
-          referencedIds: pending.affectedIds,
+          referencedIds: pendingAffectedIds,
           contextMode: ctxPacket.mode,
           contextStats: ctxPacket.statsLabel,
-          pendingConfirmation: pending,
+          pendingConfirmation: {
+            ...pending,
+            toolCalls: pendingCalls,
+            affectedIds: pendingAffectedIds,
+          },
         };
       }
 
       const execResult = executeToolCallsBatch(workingElements, parsedCalls);
       workingElements = execResult.nextElements;
       allToolRecords.push(...execResult.records);
+      execResult.records.forEach((record, index) => {
+        const call = parsedCalls[index];
+        if (record.status === 'success' && call) {
+          executedCalls.push(call);
+        }
+      });
 
       // 把工具执行结果喂回给大模型
       for (const rec of execResult.records) {
@@ -301,7 +339,10 @@ export class MockAgentRuntime implements IAgentRuntime {
       const res = executeToolCallsBatch(req.elements, calls);
       const allIds = res.diff.addedIds;
       return {
-        reply: `已在画布上为你生成「Agent 协同画布三层架构图」，共创建了 [arch_title]、[arch_ui]、[arch_ctx]、[arch_rt]、[arch_guard]、[arch_store] 等节点并完成连线。你可以继续选中任意节点让我扩写或调整布局。`,
+        reply: summarizeToolResults(
+          res.records,
+          `已在画布上为你生成「Agent 协同画布三层架构图」，共创建了 [arch_title]、[arch_ui]、[arch_ctx]、[arch_rt]、[arch_guard]、[arch_store] 等节点并完成连线。你可以继续选中任意节点让我扩写或调整布局。`
+        ),
         nextElements: res.nextElements,
         toolRecords: res.records,
         referencedIds: allIds,
@@ -378,7 +419,10 @@ export class MockAgentRuntime implements IAgentRuntime {
 
       const res = executeToolCallsBatch(req.elements, calls);
       return {
-        reply: `已按三层结构重新整理好 ${ids.map((id) => `[${id}]`).join('、')} 的位置！`,
+        reply: summarizeToolResults(
+          res.records,
+          `已按三层结构重新整理好 ${ids.map((id) => `[${id}]`).join('、')} 的位置！`
+        ),
         nextElements: res.nextElements,
         toolRecords: res.records,
         referencedIds: ids,
@@ -431,7 +475,10 @@ export class MockAgentRuntime implements IAgentRuntime {
       }
       const res = executeToolCallsBatch(req.elements, calls);
       return {
-        reply: `已删除元素 ${targetIds.map((id) => `[${id}]`).join('、')}。`,
+        reply: summarizeToolResults(
+          res.records,
+          `已删除元素 ${targetIds.map((id) => `[${id}]`).join('、')}。`
+        ),
         nextElements: res.nextElements,
         toolRecords: res.records,
         referencedIds: res.diff.deletedIds,
@@ -474,6 +521,22 @@ export function getRuntime(config: AgentConfig): IAgentRuntime {
     return new MockAgentRuntime();
   }
   return new OpenAICompatibleRuntime();
+}
+
+function summarizeToolResults(records: ToolExecutionRecord[], successText: string): string {
+  const errors = records.filter((record) => record.status === 'error');
+  const successes = records.filter((record) => record.status === 'success');
+  const errorText = errors
+    .map((record) => `${record.toolName}: ${record.errorCode ? `${record.errorCode} ` : ''}${record.message}`)
+    .join('；');
+
+  if (successes.length === 0) {
+    return `未能完成改写：${errorText || '没有工具成功执行'}。画布保持原状。`;
+  }
+  if (errors.length > 0) {
+    return `${successText}；但有 ${errors.length} 个工具执行失败：${errorText}。`;
+  }
+  return successText;
 }
 
 export function collectReferencedIds(reply: string, records: ToolExecutionRecord[]): string[] {

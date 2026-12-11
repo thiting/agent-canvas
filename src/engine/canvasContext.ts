@@ -9,6 +9,7 @@ export interface CanvasContextPacket {
 }
 
 const CLIP_THRESHOLD = 12;
+const MAX_CLIPPED_TEXT_LENGTH = 240;
 
 /**
  * 画布感知与大画布上下文裁剪器：
@@ -22,14 +23,16 @@ export function buildCanvasContext(
 ): CanvasContextPacket {
   const nodes = elements.filter(isNodeElement);
   const edges = elements.filter(isEdgeElement);
-  const selectedSet = new Set(selectedIds);
+  const existingIds = new Set(elements.map((e) => e.id));
+  const activeSelectedIds = selectedIds.filter((id) => existingIds.has(id));
+  const selectedSet = new Set(activeSelectedIds);
 
   if (elements.length <= CLIP_THRESHOLD) {
     const payload = {
       mode: 'full',
       totalElements: elements.length,
-      selectedIds,
-      nodes: nodes.map(serializeNode),
+      selectedIds: activeSelectedIds,
+      nodes: nodes.map((n) => serializeNode(n)),
       edges: edges.map(serializeEdge),
     };
     return {
@@ -44,13 +47,18 @@ export function buildCanvasContext(
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
   const includedNodeIds = new Set<string>();
 
-  // 1. 加入当前选中节点
-  for (const id of selectedIds) {
+  // 1. 加入当前选中节点（已过滤掉本地存储中遗留的 stale ID）
+  for (const id of activeSelectedIds) {
     if (nodeMap.has(id)) includedNodeIds.add(id);
   }
 
-  // 2. 加入与选中节点直接相连的节点
+  // 2. 加入与选中节点直接相连的节点；若选中的是连线，则把两端节点一起带入
   for (const edge of edges) {
+    if (selectedSet.has(edge.id)) {
+      if (nodeMap.has(edge.fromId)) includedNodeIds.add(edge.fromId);
+      if (nodeMap.has(edge.toId)) includedNodeIds.add(edge.toId);
+      continue;
+    }
     if (selectedSet.has(edge.fromId) && nodeMap.has(edge.toId)) {
       includedNodeIds.add(edge.toId);
     }
@@ -94,8 +102,10 @@ export function buildCanvasContext(
   }
 
   const includedNodes = nodes.filter((n) => includedNodeIds.has(n.id));
+  const includedNodeIdSet = new Set(includedNodes.map((n) => n.id));
+  // 只发送两端都在上下文里的连线，避免模型看到指向“不存在节点”的 fromId/toId。
   const includedEdges = edges.filter(
-    (e) => includedNodeIds.has(e.fromId) || includedNodeIds.has(e.toId) || selectedSet.has(e.id)
+    (e) => includedNodeIdSet.has(e.fromId) && includedNodeIdSet.has(e.toId)
   );
 
   const typeCounts = {
@@ -118,8 +128,8 @@ export function buildCanvasContext(
       counts: typeCounts,
       omittedNodesPreview: sampleKeywords,
     },
-    selectedIds,
-    focusedNodes: includedNodes.map(serializeNode),
+    selectedIds: activeSelectedIds,
+    focusedNodes: includedNodes.map((n) => serializeNode(n, MAX_CLIPPED_TEXT_LENGTH)),
     relatedEdges: includedEdges.map(serializeEdge),
   };
 
@@ -133,7 +143,11 @@ export function buildCanvasContext(
   };
 }
 
-function serializeNode(n: NodeElement) {
+function serializeNode(n: NodeElement, maxTextLength?: number) {
+  const text =
+    maxTextLength && n.text.length > maxTextLength
+      ? `${n.text.slice(0, maxTextLength)}…`
+      : n.text;
   return {
     id: n.id,
     type: n.type,
@@ -141,7 +155,7 @@ function serializeNode(n: NodeElement) {
     y: n.y,
     width: n.width,
     height: n.height,
-    text: n.text,
+    text,
     fill: n.fill,
   };
 }

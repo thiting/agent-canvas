@@ -15,6 +15,9 @@ export const MIN_WIDTH = 40;
 export const MAX_WIDTH = 1200;
 export const MIN_HEIGHT = 28;
 export const MAX_HEIGHT = 1000;
+export const MAX_TEXT_LENGTH = 4000;
+export const MAX_LABEL_LENGTH = 200;
+export const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
 export const STORAGE_KEYS = {
   ELEMENTS: 'agent_canvas_elements_v1',
@@ -42,11 +45,15 @@ export const CANVAS_TOOL_SPECS: ToolProtocolSpec[] = [
       '在画布上创建一个或多个节点元素（shape 图形、sticky 便签、text 纯文本）。创建后画布会立即更新。',
     successContract: '返回成功创建的每个元素 ID 列表及摘要信息。',
     failureConditions: [
-      'elements 数组为空',
+      '工具参数不是 JSON 对象 (INVALID_ARGS)',
+      'elements 数组为空 (EMPTY_ARGS)',
+      'elements 数组项不是对象 (INVALID_ITEM)',
       '指定 id 与现有画布或同批次其他元素重复 (DUPLICATE_ID)',
+      'id 不是 1~64 位字母/数字/下划线/短横线 (INVALID_ID)',
       '坐标 x/y 非法（非有限数字、小于 0 或大于 4000）(INVALID_COORDS)',
       '尺寸 width/height 非法（宽<40或>1200，高<28或>1000）(INVALID_SIZE)',
       '文本 text 为空或仅包含空白字符 (EMPTY_TEXT)',
+      '文本 text 超过 4000 字符 (TEXT_TOO_LONG)',
       'type 不是 shape / sticky / text 之一 (INVALID_TYPE)',
     ],
     parameters: {
@@ -82,9 +89,12 @@ export const CANVAS_TOOL_SPECS: ToolProtocolSpec[] = [
     description: '批量修改已有元素的文本、位置、大小或样式。不会创建新元素。',
     successContract: '返回成功更新的元素 ID 列表。',
     failureConditions: [
-      'updates 数组为空',
+      '工具参数不是 JSON 对象 (INVALID_ARGS)',
+      'updates 数组为空 (EMPTY_ARGS)',
+      'updates 数组项不是对象 (INVALID_ITEM)',
       '目标 id 在画布上不存在 (NOT_FOUND)',
       '尝试传入空文本 text (EMPTY_TEXT)',
+      '文本或连线 label 过长 (TEXT_TOO_LONG)',
       '新坐标或尺寸越界/非法 (INVALID_COORDS / INVALID_SIZE)',
     ],
     parameters: {
@@ -139,11 +149,14 @@ export const CANVAS_TOOL_SPECS: ToolProtocolSpec[] = [
     description: '在两个已有节点之间创建一条有向连线（edge）。',
     successContract: '返回新建连线的 ID 及起止节点信息。',
     failureConditions: [
-      'connections 数组为空',
+      '工具参数不是 JSON 对象 (INVALID_ARGS)',
+      'connections 数组为空 (EMPTY_ARGS)',
+      'connections 数组项不是对象 (INVALID_ITEM)',
       'fromId 或 toId 不存在或不是节点类型 (NOT_FOUND)',
       'fromId 与 toId 相同（禁止自环）(SELF_EDGE)',
       '相同方向的连线已存在 (DUPLICATE_EDGE)',
-      '指定 id 与现有元素重复 (DUPLICATE_ID)',
+      '指定 id 重复或格式非法 (DUPLICATE_ID / INVALID_ID)',
+      '连线 label 超过 200 字符 (TEXT_TOO_LONG)',
     ],
     parameters: {
       type: 'object',
@@ -175,7 +188,8 @@ export const CANVAS_TOOL_SPECS: ToolProtocolSpec[] = [
       '指定 targetIds 中有不存在的节点 (NOT_FOUND)',
       '参与布局的节点数量为 0 (EMPTY_TARGET)',
       'mode 不是 layers / grid / row 之一 (INVALID_MODE)',
-      'layers 模式下分组层数配置非法或指定了不存在的节点',
+      'layers 模式下 groups 指定了 targetIds 之外的节点 (INVALID_GROUPS)',
+      '布局结果超出画布范围 (LAYOUT_OUT_OF_BOUNDS)',
     ],
     parameters: {
       type: 'object',
@@ -207,9 +221,24 @@ export const CANVAS_TOOL_SPECS: ToolProtocolSpec[] = [
 ];
 
 let uidCounter = 1;
-export function generateId(prefix = 'el'): string {
-  uidCounter += 1;
-  return `${prefix}_${Date.now().toString(36).slice(-4)}${uidCounter}`;
+export function generateId(prefix = 'el', existingIds?: Iterable<string>): string {
+  const existing = existingIds ? new Set(existingIds) : null;
+  let id: string;
+  do {
+    uidCounter += 1;
+    id = `${prefix}_${Date.now().toString(36).slice(-4)}${uidCounter}`;
+  } while (existing?.has(id));
+  return id;
+}
+
+/**
+ * 把未知值收敛成普通对象；数组、null、原始值都视为非法工具参数。
+ * 这一步是工具协议的第一道防线，避免畸形模型输出让 Runtime 直接抛异常。
+ */
+function toPlainRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
 }
 
 export function isNodeElement(el: CanvasElement): el is NodeElement {
@@ -349,8 +378,13 @@ function executeSingleTool(
   current: CanvasElement[],
   callId: string,
   name: string,
-  args: Record<string, unknown>
+  argsInput: unknown
 ): SingleExecResult {
+  const args = toPlainRecord(argsInput);
+  if (!args) {
+    return failRecord(callId, name, {}, 'INVALID_ARGS', `${name} 失败：工具参数必须是 JSON 对象。`, current);
+  }
+
   const now = Date.now();
   const byId = new Map(current.map((e) => [e.id, e]));
 
@@ -364,8 +398,18 @@ function executeSingleTool(
     const seenIds = new Set<string>(byId.keys());
 
     for (let i = 0; i < rawList.length; i++) {
-      const item = rawList[i] as Record<string, unknown>;
-      const type = item?.type;
+      const item = toPlainRecord(rawList[i]);
+      if (!item) {
+        return failRecord(
+          callId,
+          name,
+          args,
+          'INVALID_ITEM',
+          `第 ${i + 1} 个元素必须是对象。`,
+          current
+        );
+      }
+      const type = item.type;
       if (type !== 'shape' && type !== 'sticky' && type !== 'text') {
         return failRecord(
           callId,
@@ -377,7 +421,18 @@ function executeSingleTool(
         );
       }
 
-      const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : generateId(type);
+      const explicitId = typeof item.id === 'string' ? item.id.trim() : '';
+      if (explicitId && !ID_PATTERN.test(explicitId)) {
+        return failRecord(
+          callId,
+          name,
+          args,
+          'INVALID_ID',
+          `元素 ID "${explicitId}" 非法：仅允许 1~64 位字母、数字、下划线或短横线。`,
+          current
+        );
+      }
+      const id = explicitId || generateId(type, seenIds);
       if (seenIds.has(id)) {
         return failRecord(
           callId,
@@ -435,6 +490,16 @@ function executeSingleTool(
           current
         );
       }
+      if (text.length > MAX_TEXT_LENGTH) {
+        return failRecord(
+          callId,
+          name,
+          args,
+          'TEXT_TOO_LONG',
+          `元素 "${id}" 文本过长（${text.length} 字符），最多 ${MAX_TEXT_LENGTH} 字符。`,
+          current
+        );
+      }
 
       const fontSize = isValidNumber(item.fontSize) ? Math.min(36, Math.max(12, item.fontSize)) : defaults.fontSize;
       const shapeVariant =
@@ -488,7 +553,10 @@ function executeSingleTool(
     const updated: string[] = [];
 
     for (const itemRaw of rawList) {
-      const item = itemRaw as Record<string, unknown>;
+      const item = toPlainRecord(itemRaw);
+      if (!item) {
+        return failRecord(callId, name, args, 'INVALID_ITEM', 'updates 中的每一项必须是对象。', current);
+      }
       const id = typeof item.id === 'string' ? item.id.trim() : '';
       const target = nextMap.get(id);
       if (!target) {
@@ -500,7 +568,18 @@ function executeSingleTool(
           if (typeof item.label !== 'string') {
             return failRecord(callId, name, args, 'INVALID_TEXT', `连线 "${id}" 的 label 必须是字符串。`, current);
           }
-          target.label = item.label.trim();
+          const nextLabel = item.label.trim();
+          if (nextLabel.length > MAX_LABEL_LENGTH) {
+            return failRecord(
+              callId,
+              name,
+              args,
+              'TEXT_TOO_LONG',
+              `连线 "${id}" 的 label 过长（${nextLabel.length} 字符），最多 ${MAX_LABEL_LENGTH} 字符。`,
+              current
+            );
+          }
+          target.label = nextLabel;
         }
         if (typeof item.stroke === 'string' && item.stroke.trim()) {
           target.stroke = item.stroke.trim();
@@ -521,7 +600,18 @@ function executeSingleTool(
             current
           );
         }
-        target.text = item.text.trim();
+        const nextText = item.text.trim();
+        if (nextText.length > MAX_TEXT_LENGTH) {
+          return failRecord(
+            callId,
+            name,
+            args,
+            'TEXT_TOO_LONG',
+            `更新失败：元素 "${id}" 文本过长（${nextText.length} 字符），最多 ${MAX_TEXT_LENGTH} 字符。`,
+            current
+          );
+        }
+        target.text = nextText;
       }
 
       if (item.x !== undefined) {
@@ -625,7 +715,10 @@ function executeSingleTool(
     const toAdd: EdgeElement[] = [];
 
     for (const raw of rawList) {
-      const item = raw as Record<string, unknown>;
+      const item = toPlainRecord(raw);
+      if (!item) {
+        return failRecord(callId, name, args, 'INVALID_ITEM', 'connections 中的每一项必须是对象。', current);
+      }
       const fromId = typeof item.fromId === 'string' ? item.fromId.trim() : '';
       const toId = typeof item.toId === 'string' ? item.toId.trim() : '';
 
@@ -647,18 +740,41 @@ function executeSingleTool(
       }
       existingPairs.add(pairKey);
 
-      const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : generateId('edge');
+      const explicitId = typeof item.id === 'string' ? item.id.trim() : '';
+      if (explicitId && !ID_PATTERN.test(explicitId)) {
+        return failRecord(
+          callId,
+          name,
+          args,
+          'INVALID_ID',
+          `连线 ID "${explicitId}" 非法：仅允许 1~64 位字母、数字、下划线或短横线。`,
+          current
+        );
+      }
+      const id = explicitId || generateId('edge', seenIds);
       if (seenIds.has(id)) {
         return failRecord(callId, name, args, 'DUPLICATE_ID', `连线失败：ID "${id}" 重复。`, current);
       }
       seenIds.add(id);
+
+      const label = typeof item.label === 'string' ? item.label.trim() : undefined;
+      if (label && label.length > MAX_LABEL_LENGTH) {
+        return failRecord(
+          callId,
+          name,
+          args,
+          'TEXT_TOO_LONG',
+          `连线标签过长（${label.length} 字符），最多 ${MAX_LABEL_LENGTH} 字符。`,
+          current
+        );
+      }
 
       toAdd.push({
         id,
         type: 'edge',
         fromId,
         toId,
-        label: typeof item.label === 'string' ? item.label.trim() : undefined,
+        label,
         stroke: typeof item.stroke === 'string' && item.stroke.trim() ? item.stroke.trim() : '#64748b',
         createdAt: now,
         updatedAt: now,
@@ -753,6 +869,16 @@ function executeSingleTool(
             if (!found || !isNodeElement(found)) {
               return failRecord(callId, name, args, 'NOT_FOUND', `分层参数非法：节点 "${id}" 不存在。`, current);
             }
+            if (!targetIdSet.has(id)) {
+              return failRecord(
+                callId,
+                name,
+                args,
+                'INVALID_GROUPS',
+                `分层参数非法：节点 "${id}" 不在 targetIds 中，已拒绝执行以避免移动未选中节点。`,
+                current
+              );
+            }
             if (!assigned.has(id)) {
               assigned.add(id);
               layerNodes.push(found);
@@ -788,6 +914,28 @@ function executeSingleTool(
         }
         cursorY += maxH + layerGapY;
       });
+    }
+
+    // 逐个节点 clamp 会把越界节点挤到同一个边界上，反而制造重叠。
+    // 因此先整体校验布局结果，超出画布域时明确失败，让 Agent/用户缩小间距或换布局。
+    for (const node of targetNodes) {
+      const pos = positionUpdates.get(node.id);
+      if (
+        pos &&
+        (pos.x < MIN_COORD ||
+          pos.y < MIN_COORD ||
+          pos.x + node.width > MAX_COORD ||
+          pos.y + node.height > MAX_COORD)
+      ) {
+        return failRecord(
+          callId,
+          name,
+          args,
+          'LAYOUT_OUT_OF_BOUNDS',
+          `布局结果超出画布范围：节点 "${node.id}" 将位于 (${pos.x}, ${pos.y})，尺寸 ${node.width}x${node.height}，允许范围 [${MIN_COORD}, ${MAX_COORD}]。`,
+          current
+        );
+      }
     }
 
     const nextElements = current.map((el) => {
@@ -859,10 +1007,10 @@ function computeAutoLayers(
     if (deg === 0) queue.push(id);
   });
 
-  let visited = 0;
+  const processed = new Set<string>();
   while (queue.length > 0) {
     const curr = queue.shift()!;
-    visited += 1;
+    processed.add(curr);
     const currLv = level.get(curr) || 0;
     for (const nxt of adj.get(curr) || []) {
       level.set(nxt, Math.max(level.get(nxt) || 0, currLv + 1));
@@ -872,11 +1020,19 @@ function computeAutoLayers(
     }
   }
 
-  // 有环 fallback
-  if (visited < nodes.length) {
-    const sorted = [...nodes].sort((a, b) => a.y - b.y || a.x - b.x);
-    sorted.forEach((n, idx) => {
-      if (!level.has(n.id)) level.set(n.id, Math.floor(idx / 3));
+  // 有环 fallback：Kahn 算法无法处理的节点按 Y/X 阅读顺序补到已有层之后。
+  // 注意 level 对全部节点初始化过，因此不能再使用 !level.has(id) 判断。
+  if (processed.size < nodes.length) {
+    const remaining = nodes
+      .filter((n) => !processed.has(n.id))
+      .sort((a, b) => a.y - b.y || a.x - b.x);
+    const maxProcessedLevel = processed.size > 0
+      ? Math.max(...Array.from(processed).map((id) => level.get(id) || 0))
+      : -1;
+    const layerCount = Math.min(3, Math.max(1, Math.ceil(remaining.length / 2)));
+    const perLayer = Math.max(1, Math.ceil(remaining.length / layerCount));
+    remaining.forEach((n, idx) => {
+      level.set(n.id, maxProcessedLevel + 1 + Math.floor(idx / perLayer));
     });
   }
 
@@ -906,29 +1062,65 @@ export function checkNeedsHumanConfirmation(
   const totalNodes = elements.filter(isNodeElement).length;
   const affectedSet = new Set<string>();
   const reasons: string[] = [];
+  const elementMap = new Map(elements.map((element) => [element.id, element]));
+  const requestedDeleteIds = new Set<string>();
+  const requestedLayoutIds = new Set<string>();
+  let layoutAllNodes = false;
 
+  // 先汇总整批调用，避免模型把一次大删除拆成多个单条 delete 来绕过阈值。
   for (const call of toolCalls) {
-    if (call.name === 'delete_elements' && Array.isArray(call.args.ids)) {
-      const ids = call.args.ids.filter((x): x is string => typeof x === 'string');
-      if (ids.length >= 3 || (totalNodes > 0 && ids.length >= 2 && ids.length / totalNodes >= 0.3)) {
-        ids.forEach((id) => affectedSet.add(id));
-        reasons.push(`批量删除 ${ids.length} 个元素`);
+    const args = toPlainRecord(call.args);
+    if (!args) continue;
+
+    if (call.name === 'delete_elements' && Array.isArray(args.ids)) {
+      for (const rawId of args.ids) {
+        if (typeof rawId !== 'string') continue;
+        const id = rawId.trim();
+        if (elementMap.has(id)) requestedDeleteIds.add(id);
       }
     }
     if (call.name === 'layout_elements') {
-      const targetIds = Array.isArray(call.args.targetIds)
-        ? call.args.targetIds.filter((x): x is string => typeof x === 'string')
-        : [];
-      const count = targetIds.length > 0 ? targetIds.length : totalNodes;
-      if (count >= 4) {
-        if (targetIds.length > 0) {
-          targetIds.forEach((id) => affectedSet.add(id));
-        } else {
-          elements.filter(isNodeElement).forEach((n) => affectedSet.add(n.id));
+      if (Array.isArray(args.targetIds) && args.targetIds.length > 0) {
+        for (const rawId of args.targetIds) {
+          if (typeof rawId !== 'string') continue;
+          const id = rawId.trim();
+          // 不要求目标节点已存在：同一轮前面的 create_elements 可能刚创建它们。
+          if (id) requestedLayoutIds.add(id);
         }
-        reasons.push(`大范围重排 ${count} 个节点布局（${String(call.args.mode || 'layers')}）`);
+      } else {
+        layoutAllNodes = true;
       }
     }
+  }
+
+  // 删除节点会级联清理连线，确认阈值应使用实际受影响元素数。
+  const affectedDeleteIds = new Set(requestedDeleteIds);
+  for (const element of elements) {
+    if (
+      isEdgeElement(element) &&
+      (affectedDeleteIds.has(element.fromId) || affectedDeleteIds.has(element.toId))
+    ) {
+      affectedDeleteIds.add(element.id);
+    }
+  }
+  if (affectedDeleteIds.size > 0) {
+    if (
+      affectedDeleteIds.size >= 3 ||
+      (totalNodes > 0 && affectedDeleteIds.size >= 2 && affectedDeleteIds.size / totalNodes >= 0.3)
+    ) {
+      affectedDeleteIds.forEach((id) => affectedSet.add(id));
+      reasons.push(`批量删除 ${affectedDeleteIds.size} 个元素（含级联连线）`);
+    }
+  }
+
+  const layoutCount = layoutAllNodes ? totalNodes : requestedLayoutIds.size;
+  if (layoutCount >= 4) {
+    if (layoutAllNodes) {
+      elements.filter(isNodeElement).forEach((node) => affectedSet.add(node.id));
+    } else {
+      requestedLayoutIds.forEach((id) => affectedSet.add(id));
+    }
+    reasons.push(`大范围重排 ${layoutCount} 个节点布局（layers/grid/row）`);
   }
 
   if (reasons.length === 0) return null;
