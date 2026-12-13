@@ -204,6 +204,29 @@ export const CANVAS_TOOL_SPECS: ToolProtocolSpec[] = [
       required: ['mode'],
     },
   },
+  {
+    name: 'duplicate_elements',
+    description: '批量复制指定的已有节点（图形、便签或文本），并按偏移量放到新位置。',
+    successContract: '返回复制生成的新节点 ID 列表。',
+    failureConditions: [
+      'ids 数组为空 (EMPTY_ARGS)',
+      '目标 id 不存在或不是节点类型 (NOT_FOUND)',
+      '复制后的坐标超出 [0, 4000] 范围 (INVALID_COORDS)',
+    ],
+    parameters: {
+      type: 'object',
+      properties: {
+        ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '需要复制的节点 ID 列表',
+        },
+        offsetX: { type: 'number', description: '横向偏移像素，默认 220' },
+        offsetY: { type: 'number', description: '纵向偏移像素，默认 40' },
+      },
+      required: ['ids'],
+    },
+  },
 ];
 
 let uidCounter = 1;
@@ -817,7 +840,71 @@ function executeSingleTool(
       deleted: [],
     };
   }
+    if (name === 'duplicate_elements') {
+    const rawIds = args.ids;
+    // 安检 1：ids 必须是非空数组
+    if (!Array.isArray(rawIds) || rawIds.length === 0) {
+      return failRecord(callId, name, args, 'EMPTY_ARGS', 'duplicate_elements 失败：ids 不能为空。', current);
+    }
 
+    // 如果 AI 没传偏移量，默认往右移 220、往下移 40；传了就必须是合法数字
+    const offsetX = args.offsetX === undefined ? 220 : args.offsetX;
+    const offsetY = args.offsetY === undefined ? 40 : args.offsetY;
+    if (!isValidNumber(offsetX) || !isValidNumber(offsetY)) {
+      return failRecord(callId, name, args, 'INVALID_COORDS', '偏移量 offsetX / offsetY 必须是数字。', current);
+    }
+
+    const copiedNodes: NodeElement[] = [];
+
+    for (const rawId of rawIds) {
+      const id = typeof rawId === 'string' ? rawId.trim() : '';
+      const source = byId.get(id);
+      // 安检 2：要复制的原节点必须存在，且不能单独复制连线
+      if (!source || !isNodeElement(source)) {
+        return failRecord(callId, name, args, 'NOT_FOUND', `复制失败：找不到节点 "${id}"。`, current);
+      }
+
+      const newX = Math.round(source.x + offsetX);
+      const newY = Math.round(source.y + offsetY);
+      // 安检 3：复制出去的新坐标不能越界
+      if (newX < MIN_COORD || newX > MAX_COORD || newY < MIN_COORD || newY > MAX_COORD) {
+        return failRecord(
+          callId,
+          name,
+          args,
+          'INVALID_COORDS',
+          `复制失败：节点 "${id}" 偏移后坐标 (${newX}, ${newY}) 超出允许范围 [${MIN_COORD}, ${MAX_COORD}]。`,
+          current
+        );
+      }
+
+     
+      copiedNodes.push({
+        ...source,
+        id: generateId(source.type),
+        x: newX,
+        y: newY,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    const added = copiedNodes.map((n) => n.id);
+    return {
+      nextElements: [...current, ...copiedNodes], // 拼接出新画布数组
+      record: {
+        id: callId,
+        toolName: name,
+        args,
+        status: 'success',
+        message: `成功复制生成 ${added.length} 个新节点：${added.join(', ')}`,
+        affectedIds: added,
+      },
+      added,
+      updated: [],
+      deleted: [],
+    };
+  }
   return failRecord(callId, name, args, 'UNKNOWN_TOOL', `未知工具：${name}`, current);
 }
 

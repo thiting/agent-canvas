@@ -134,6 +134,19 @@ async function runTests() {
   assert.ok(mockErr.toolRecords.every((rec) => rec.status === 'error'));
 
   console.log('ALL_TESTS_PASSED: 5 core test suites succeeded.');
+  // 6. duplicate_elements 复制工具与越界拦截测试
+  const dupOk = store.executeToolCallsBatch(r1.nextElements, [
+    { id: 'dup_1', name: 'duplicate_elements', args: { ids: ['a'], offsetX: 220, offsetY: 40 } },
+  ]);
+  assert.equal(dupOk.anySuccess, true, '正常复制应执行成功');
+  assert.equal(dupOk.nextElements.length, 4, '复制 1 个节点后总元素应从 3 变成 4');
+
+  const dupBad = store.executeToolCallsBatch(r1.nextElements, [
+    { id: 'dup_2', name: 'duplicate_elements', args: { ids: ['a'], offsetX: 9999 } },
+  ]);
+  assert.equal(dupBad.anySuccess, false, '超出范围的偏移应被拦截');
+  assert.equal(dupBad.records[0].errorCode, 'INVALID_COORDS');
+  assert.equal(dupBad.nextElements.length, 3, '失败时原画布长度应保持 3 不变');
 }
 
 try {
