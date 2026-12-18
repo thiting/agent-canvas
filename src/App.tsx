@@ -68,7 +68,8 @@ export function App() {
   const [highlightedIds, setHighlightedIds] = useState<string[]>([]);
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
   const [isBusy, setIsBusy] = useState(false);
-
+    // 保存顶部搜索框里输入的关键词
+  const [searchText, setSearchText] = useState('');
   // 本地持久化同步：刷新后画布与 Agent 执行记录不丢失
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.ELEMENTS, JSON.stringify(elements));
@@ -102,7 +103,23 @@ export function App() {
       setHighlightedIds((prev) => (prev === ids ? [] : prev));
     }, 2200);
   };
+  // 根据关键词搜索画布元素，并选中 + 闪烁高亮
+  const handleSearchElements = () => {
+    const keyword = searchText.trim().toLowerCase(); // 去掉前后空格并统一转小写
+    if (!keyword) return; // 没输入内容就直接结束
 
+    // 找出文字或连线标签里包含关键词的元素，并只收集它们的 id
+    const matchedIds = elements
+      .filter((el) => {
+        // 连线元素(edge)只有 label，普通节点才有 text，所以这里分开取
+        const content = (el.type === 'edge' ? (el.label ?? '') : el.text).toLowerCase();
+        return content.includes(keyword);
+      })
+      .map((el) => el.id);
+
+    setSelectedIds(matchedIds); // 在画布上选中找到的元素
+    flashHighlight(matchedIds); // 触发 2.2 秒黄色闪烁高亮
+  };
   // 查找最近一条尚未撤销、且包含改写快照的 Agent 日志
   const latestUndoableLogIndex = useMemo(() => {
     for (let i = logs.length - 1; i >= 0; i--) {
@@ -344,6 +361,26 @@ export function App() {
         </div>
 
         <div className="flex items-center gap-2 text-xs">
+                    {/* 关键词搜索定位框 */}
+          <div className="flex items-center gap-1">
+            <input
+              type="text"
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)} // 每次打字更新关键词
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') handleSearchElements(); // 按回车直接搜索
+              }}
+              placeholder="搜节点文字..."
+              className="w-28 px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 focus:outline-none focus:border-indigo-400"
+            />
+            <button
+              type="button"
+              onClick={handleSearchElements} // 点击按钮触发搜索
+              className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 transition"
+            >
+              定位
+            </button>
+          </div>
           <button
             type="button"
             onClick={() => {

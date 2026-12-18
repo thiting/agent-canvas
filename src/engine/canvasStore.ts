@@ -846,6 +846,9 @@ function executeSingleTool(
     if (!Array.isArray(rawIds) || rawIds.length === 0) {
       return failRecord(callId, name, args, 'EMPTY_ARGS', 'duplicate_elements 失败：ids 不能为空。', current);
     }
+    if(rawIds.length>20){
+      return failRecord(callId,name,args,'TOO_MANY_ITEMS','单次最多只能复制20个节点',current);
+    }
 
     // 如果 AI 没传偏移量，默认往右移 220、往下移 40；传了就必须是合法数字
     const offsetX = args.offsetX === undefined ? 220 : args.offsetX;

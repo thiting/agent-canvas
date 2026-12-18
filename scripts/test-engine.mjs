@@ -133,7 +133,7 @@ async function runTests() {
   assert.equal(mockErr.nextElements.length, 3);
   assert.ok(mockErr.toolRecords.every((rec) => rec.status === 'error'));
 
-  console.log('ALL_TESTS_PASSED: 5 core test suites succeeded.');
+ 
   // 6. duplicate_elements 复制工具与越界拦截测试
   const dupOk = store.executeToolCallsBatch(r1.nextElements, [
     { id: 'dup_1', name: 'duplicate_elements', args: { ids: ['a'], offsetX: 220, offsetY: 40 } },
@@ -147,6 +147,12 @@ async function runTests() {
   assert.equal(dupBad.anySuccess, false, '超出范围的偏移应被拦截');
   assert.equal(dupBad.records[0].errorCode, 'INVALID_COORDS');
   assert.equal(dupBad.nextElements.length, 3, '失败时原画布长度应保持 3 不变');
+  const dupTOOMANY = store.executeToolCallsBatch(r1.nextElements, [
+    { id: 'dup_3', name: 'duplicate_elements', args: { ids: Array(21).fill('a') } },
+  ]);
+  assert.equal(dupTOOMANY.anySuccess, false);
+  assert.equal(dupTOOMANY.records[0].errorCode, 'TOO_MANY_ITEMS'); 
+  console.log('ALL_TESTS_PASSED: 6 core test suites succeeded.');
 }
 
 try {

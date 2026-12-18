@@ -57,7 +57,7 @@
 
 在 `src/runtime/agentRuntime.ts` 中定义了统一接口 `IAgentRuntime`，将真实模型实现（`OpenAICompatibleRuntime`）与离线兜底实现（`MockAgentRuntime`）解耦。
 
-所有改画布动作均通过 `src/engine/canvasStore.ts` 中定义的 5 个工具完成，每个工具都包含严格入参校验：
+所有改画布动作均通过 `src/engine/canvasStore.ts` 中定义的 6 个工具完成，每个工具都包含严格入参校验：
 
 | 工具名称 | 核心功能 | 主要入参 | 成功返回 | 失败条件与错误码 |
 | --- | --- | --- | --- | --- |
@@ -66,6 +66,7 @@
 | `delete_elements` | 删除元素并自动级联清理关联连线 | `ids[]` | 被删元素与关联连线 ID 列表 | `EMPTY_ARGS`；`NOT_FOUND` 任一 ID 不存在 |
 | `connect_elements` | 在两节点间创建有向箭头连线 | `connections[]` (`fromId`, `toId`, 可选 `label/stroke`) | 新建连线 ID 列表 | `NOT_FOUND` 起终点不存在；`SELF_EDGE` 禁止自连；`DUPLICATE_EDGE` 重复连线；`DUPLICATE_ID` |
 | `layout_elements` | 自动整理布局（分层/网格/横向流） | `mode` (`layers`/`grid`/`row`), 可选 `targetIds`, `groups` | 重排后的节点 ID 列表 | `INVALID_MODE`；`NOT_FOUND`；`EMPTY_TARGET` 无节点；`groups` 含不存在 ID |
+| `duplicate_elements` | 批量复制已有元素并向右下偏移 | `ids[]` | 新复制的元素 ID 列表 | `EMPTY_ARGS`；`NOT_FOUND` 任一 ID 不存在；`TOO_MANY_ITEMS` 单次复制超过 20 个节点 |
 
 ---
 
@@ -90,3 +91,11 @@
 3. **选中分析与整理**：点击顶部「杂乱流程样例」，框选一组节点提问「这组流程在干什么」，再发送「整理成三层」，展示大范围重排的**人工确认拦截弹窗**与确认后的分层结果，然后演示**「撤销 AI」**回滚。
 4. **大图上下文裁剪**：点击「大图裁剪样例(18元素)」，观察感知策略条自动切换为「大图摘要裁剪」，结合关键词提问验证裁剪感知。
 5. **错误拦截保护**：点击快捷指令「测试非法拦截」，展示非法坐标/空文本/重复 ID 被拦截报错且画布依然可正常使用。
+
+---
+
+## 七、 自主扩展功能记录
+
+1. **菱形判断节点（`diamond`）**：在 `src/components/CanvasBoard.tsx` 中扩展 SVG `<polygon>` 菱形渲染与右侧属性栏一键切换。
+2. **批量复制与上限防呆（`duplicate_elements`）**：在 `src/engine/canvasStore.ts` 中新增批量复制工具，并在 `TOO_MANY_ITEMS` 校验中拦截单次超过 20 个节点的复制请求，配套单元测试见 `scripts/test-engine.mjs`。
+3. **关键词搜索定位**：在 `src/App.tsx` 顶部工具栏实现节点文字与连线标签关键词过滤、自动选中并触发脉冲高亮定位。
